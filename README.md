@@ -7,5 +7,3 @@
 More information:
 
 <https://www.weigu.lu/books_tutorials/guide_2_riscv/index.html>
-
-***Coming soon***

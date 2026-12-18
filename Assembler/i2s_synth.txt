@@ -1,0 +1,1049 @@
+To get the best performance from your Pico 2 (RP2350), you should use DMA (Direct Memory Access) with dual ping-pong buffers. This approach frees up the Cortex-M33 CPU cores completely: while the DMA is streaming one buffer to the PIO I2S hardware, the CPU can calculate the next set of audio samples in the background.Below is the complete C/C++ implementation for the Pico SDK utilizing two DMA channels that chain to one another for continuous loop-free playback.
+
+#include <math.h>
+#include "pico/stdlib.h"
+#include "hardware/pio.h"
+#include "hardware/dma.h"
+#include "hardware/clocks.h"
+#include "audio_i2s.pio.h"
+
+// Hardware Pin Configuration
+#define DATA_PIN 18
+#define BCLK_PIN 16 // WS/LRCK will automatically be pin 17 (BCLK + 1)
+
+// Audio Buffer Configuration
+#define WAVETABLE_SIZE 2048
+#define BUFFER_SIZE     256 // Number of stereo samples per processing chunk
+
+// Global Arrays
+int16_t wavetable[WAVETABLE_SIZE];
+uint32_t audio_buffer_0[BUFFER_SIZE];
+uint32_t audio_buffer_1[BUFFER_SIZE];
+
+// Phase Accumulator state variables
+uint32_t phase_accumulator = 0;
+uint32_t phase_increment = 0;
+
+// DMA Tracking
+int dma_chan_a;
+int dma_chan_b;
+
+// Convert frequency to fixed-point Q16.16 phase increment step
+void set_frequency(float frequency) {
+    phase_increment = (uint32_t)((frequency * WAVETABLE_SIZE / 48000.0f) * 65536.0f);
+}
+
+// Generate synthesized audio inside a targeted ping-pong buffer
+void fill_audio_buffer(uint32_t *buffer) {
+    for (int i = 0; i < BUFFER_SIZE; i++) {
+        phase_accumulator += phase_increment;
+
+        // Extract the integer index (top 16 bits) and mask to loop over 2048 array
+        uint32_t index = (phase_accumulator >> 16) & (WAVETABLE_SIZE - 1);
+
+        int16_t sample = wavetable[index];
+
+        // Interleave Mono to 32-bit Stereo Word (Left = lower 16-bits, Right = upper 16-bits)
+        buffer[i] = ((uint32_t)sample << 16) | (uint16_t)(sample & 0xFFFF);
+    }
+}
+
+// Interrupt Handler: Fired immediately when a DMA channel completes its transfer
+void dma_handler() {
+    if (dma_hw->ints0 & (1u << dma_chan_a)) {
+        dma_hw->ints0 = (1u << dma_chan_a); // Clear interrupt flag
+        // Buffer 0 just finished playing; CPU refills Buffer 0 while Buffer 1 plays
+        fill_audio_buffer(audio_buffer_0);
+    }
+    if (dma_hw->ints0 & (1u << dma_chan_b)) {
+        dma_hw->ints0 = (1u << dma_chan_b); // Clear interrupt flag
+        // Buffer 1 just finished playing; CPU refills Buffer 1 while Buffer 0 plays
+        fill_audio_buffer(audio_buffer_1);
+    }
+}
+
+int main() {
+    stdio_init_all();
+
+    // 1. Initialize Wavetable with a standard Sine Wave
+    for (int i = 0; i < WAVETABLE_SIZE; i++) {
+        wavetable[i] = (int16_t)(32767.0f * sinf((2.0f * M_PI * i) / WAVETABLE_SIZE));
+    }
+    set_frequency(440.0f); // Generate A440 concert pitch
+
+    // Prime both ping-pong buffers with starting audio samples
+    fill_audio_buffer(audio_buffer_0);
+    fill_audio_buffer(audio_buffer_1);
+
+    // 2. PIO Initialization
+    PIO pio = pio0;
+    uint sm = pio_claim_unused_sm(pio, true);
+    uint offset = pio_add_program(pio, &audio_i2s_program);
+
+    // I2S setup logic: 48000Hz * 32 bits * 2 cycles per bit = 3.072 MHz
+    float clk_div = (float)clock_get_hz(clk_sys) / 3072000.0f;
+    audio_i2s_program_init(pio, sm, offset, clk_div, DATA_PIN, BCLK_PIN);
+
+    // 3. Claim two DMA channels
+    dma_chan_a = dma_claim_unused_channel(true);
+    dma_chan_b = dma_claim_unused_channel(true);
+
+    // Configure DMA Channel A
+    dma_channel_config c_a = dma_channel_get_default_config(dma_chan_a);
+    channel_config_set_transfer_data_size(&c_a, DMA_SIZE_32); // Send full 32-bit stereo data
+    channel_config_set_read_increment(&c_a, true);            // Move to next sample in array
+    channel_config_set_write_increment(&c_a, false);           // Target stays fixed on PIO FIFO
+    channel_config_set_dreq(&c_a, pio_get_dreq(pio, sm, true)); // Sync tempo with PIO TX rate
+    channel_config_set_chain_to(&c_a, dma_chan_b);             // Fire Channel B when done
+
+    dma_channel_configure(
+        dma_chan_a, &c_a,
+        &pio->txf[sm],     // Destination: PIO TX FIFO
+        audio_buffer_0,    // Source: Audio Buffer 0
+        BUFFER_SIZE,       // Transfer item count
+        false              // Do not trigger immediately
+    );
+
+    // Configure DMA Channel B
+    dma_channel_config c_b = dma_channel_get_default_config(dma_chan_b);
+    channel_config_set_transfer_data_size(&c_b, DMA_SIZE_32);
+    channel_config_set_read_increment(&c_b, true);
+    channel_config_set_write_increment(&c_b, false);
+    channel_config_set_dreq(&c_b, pio_get_dreq(pio, sm, true));
+    channel_config_set_chain_to(&c_b, dma_chan_a);             // Fire Channel A when done
+
+    dma_channel_configure(
+        dma_chan_b, &c_b,
+        &pio->txf[sm],     // Destination: PIO TX FIFO
+        audio_buffer_1,    // Source: Audio Buffer 1
+        BUFFER_SIZE,       // Transfer item count
+        false              // Do not trigger immediately
+    );
+
+    // 4. Configure DMA Interrupts to alert the CPU when buffers empty
+    dma_set_irq0_channel_mask_enabled((1u << dma_chan_a) | (1u << dma_chan_b), true);
+    irq_set_exclusive_handler(DMA_IRQ_0, dma_handler);
+    irq_set_enabled(DMA_IRQ_0, true);
+
+    // 5. Fire up the first DMA channel to launch continuous audio stream
+    dma_channel_start(dma_chan_a);
+
+    // Infinite loop: CPU is completely free for other user tasks!
+    while (1) {
+        __wfi(); // Wait for Interrupt to save processor power
+    }
+}
+
+Why this design shines on the Pico 2 (RP2350)Zero Audio Stuttering: The chaining mechanism occurs inside the hardware registers. The Pico will never drop a sample due to CPU lag or late interrupts.Bitwise Table Wrapping: By restricting the WAVETABLE_SIZE to a power of 2 (2048), we swap slow modulo operations (%) for a single bitwise mask operational step: & (WAVETABLE_SIZE - 1). This takes exactly 1 CPU cycle.
+
+------------------------------------------------
+
+Would you like to expand this into a multi-oscillator synth architecture or add linear interpolation for artifact-free high-frequency notes? Yes
+
+Here is the upgraded C/C++ architecture for your Pico 2 (RP2350). This version introduces linear interpolation to eliminate digital distortion (zipper noise) when pitch-shifting, alongside a 4-oscillator polyphonic mixer that leverages the RP2350's hardware floating-point acceleration.How Linear Interpolation WorksInstead of rounding the phase index to the nearest whole sample (which causes stepping artifacts), we extract the fractional remainder between two adjacent samples and calculate a precise intermediate value:\(\text{Sample}=\text{Current}+\text{Fraction}\times (\text{Next}-\text{Current})\)
+
+#include <math.h>
+#include "pico/stdlib.h"
+#include "hardware/pio.h"
+#include "hardware/dma.h"
+#include "hardware/clocks.h"
+#include "audio_i2s.pio.h"
+
+#define DATA_PIN 18
+#define BCLK_PIN 16
+
+#define WAVETABLE_SIZE 2048
+#define WAVETABLE_MASK (WAVETABLE_SIZE - 1)
+#define BUFFER_SIZE     256
+#define MAX_OSCILLATORS   4  // 4-voice polyphony
+
+// Struct representing a single playable voice
+typedef struct {
+    uint32_t phase_accumulator;
+    uint32_t phase_increment;
+    float volume; // 0.0f to 1.0f
+    bool active;
+} Oscillator;
+
+// Global System Variables
+int16_t wavetable[WAVETABLE_SIZE];
+uint32_t audio_buffer_0[BUFFER_SIZE];
+uint32_t audio_buffer_1[BUFFER_SIZE];
+Oscillator synth_voices[MAX_OSCILLATORS];
+
+int dma_chan_a;
+int dma_chan_b;
+
+// Helper to assign a specific frequency and volume to an active voice channel
+void note_on(uint8_t voice_id, float frequency, float volume) {
+    if (voice_id >= MAX_OSCILLATORS) return;
+
+    synth_voices[voice_id].phase_increment = (uint32_t)((frequency * WAVETABLE_SIZE / 48000.0f) * 65536.0f);
+    synth_voices[voice_id].volume = volume;
+    synth_voices[voice_id].active = true;
+}
+
+// Disable a voice tracking channel
+void note_off(uint8_t voice_id) {
+    if (voice_id < MAX_OSCILLATORS) {
+        synth_voices[voice_id].active = false;
+    }
+}
+
+// Processing block: Interpolates and mixes active channels into the target DMA array
+void fill_audio_buffer(uint32_t *buffer) {
+    for (int i = 0; i < BUFFER_SIZE; i++) {
+        float mixed_sample = 0.0f;
+
+        // Loop through and sum all active oscillators
+        for (int v = 0; v < MAX_OSCILLATORS; v++) {
+            if (!synth_voices[v].active) continue;
+
+            // 1. Advance phase accumulator
+            synth_voices[v].phase_accumulator += synth_voices[v].phase_increment;
+
+            // 2. Separate into integer index and fractional component
+            uint32_t idx_integer = (synth_voices[v].phase_accumulator >> 16) & WAVETABLE_MASK;
+            uint32_t idx_next    = (idx_integer + 1) & WAVETABLE_MASK;
+
+            // Convert lower 16 bits of phase into a float remainder scaler [0.0 to 1.0]
+            float fraction = (float)(synth_voices[v].phase_accumulator & 0xFFFF) / 65536.0f;
+
+            // 3. Fetch boundaries
+            float sample_current = (float)wavetable[idx_integer];
+            float sample_next    = (float)wavetable[idx_next];
+
+            // 4. Linear interpolation formula
+            float interpolated = sample_current + fraction * (sample_next - sample_current);
+
+            // 5. Mix into sample accumulator scaled by individual voice volume
+            mixed_sample += interpolated * synth_voices[v].volume;
+        }
+
+        // Final master mix limiter clamping to prevent digital clipping
+        if (mixed_sample > 32767.0f)  mixed_sample = 32767.0f;
+        if (mixed_sample < -32768.0f) mixed_sample = -32768.0f;
+
+        int16_t output_sample = (int16_t)mixed_sample;
+
+        // Pack into 32-bit interleaved stereo frame (Left / Right matched)
+        buffer[i] = ((uint32_t)output_sample << 16) | (uint16_t)(output_sample & 0xFFFF);
+    }
+}
+
+// DMA Ping-Pong Interrupt Handler
+void dma_handler() {
+    if (dma_hw->ints0 & (1u << dma_chan_a)) {
+        dma_hw->ints0 = (1u << dma_chan_a);
+        fill_audio_buffer(audio_buffer_0);
+    }
+    if (dma_hw->ints0 & (1u << dma_chan_b)) {
+        dma_hw->ints0 = (1u << dma_chan_b);
+        fill_audio_buffer(audio_buffer_1);
+    }
+}
+
+int main() {
+    stdio_init_all();
+
+    // 1. Initialize Wavetable with a standard Sine Wave
+    for (int i = 0; i < WAVETABLE_SIZE; i++) {
+        wavetable[i] = (int16_t)(32767.0f * sinf((2.0f * M_PI * i) / WAVETABLE_SIZE));
+    }
+
+    // Initialize voice registers to a clean state
+    for (int v = 0; v < MAX_OSCILLATORS; v++) {
+        synth_voices[v].phase_accumulator = 0;
+        synth_voices[v].active = false;
+    }
+
+    // 2. Play a 4-Note Polyphonic Chord (C Major: C4, E4, G4, C5)
+    // Volumes are scaled down to 0.25 max to prevent total mix clipping
+    note_on(0, 261.63f, 0.25f); // C4
+    note_on(1, 329.63f, 0.25f); // E4
+    note_on(2, 392.00f, 0.25f); // G4
+    note_on(3, 523.25f, 0.25f); // C5
+
+    // Prime audio buffers
+    fill_audio_buffer(audio_buffer_0);
+    fill_audio_buffer(audio_buffer_1);
+
+    // 3. Setup PIO Hardware State Machine
+    PIO pio = pio0;
+    uint sm = pio_claim_unused_sm(pio, true);
+    uint offset = pio_add_program(pio, &audio_i2s_program);
+    float clk_div = (float)clock_get_hz(clk_sys) / 3072000.0f;
+    audio_i2s_program_init(pio, sm, offset, clk_div, DATA_PIN, BCLK_PIN);
+
+    // 4. Claim and configure dual DMA channels
+    dma_chan_a = dma_claim_unused_channel(true);
+    dma_chan_b = dma_claim_unused_channel(true);
+
+    // Configure DMA A
+    dma_channel_config c_a = dma_channel_get_default_config(dma_chan_a);
+    channel_config_set_transfer_data_size(&c_a, DMA_SIZE_32);
+    channel_config_set_read_increment(&c_a, true);
+    channel_config_set_write_increment(&c_a, false);
+    channel_config_set_dreq(&c_a, pio_get_dreq(pio, sm, true));
+    channel_config_set_chain_to(&c_a, dma_chan_b);
+    dma_channel_configure(dma_chan_a, &c_a, &pio->txf[sm], audio_buffer_0, BUFFER_SIZE, false);
+
+    // Configure DMA B
+    dma_channel_config c_b = dma_channel_get_default_config(dma_chan_b);
+    channel_config_set_transfer_data_size(&c_b, DMA_SIZE_32);
+    channel_config_set_read_increment(&c_b, true);
+    channel_config_set_write_increment(&c_b, false);
+    channel_config_set_dreq(&c_b, pio_get_dreq(pio, sm, true));
+    channel_config_set_chain_to(&c_b, dma_chan_a);
+    dma_channel_configure(dma_chan_b, &c_b, &pio->txf[sm], audio_buffer_1, BUFFER_SIZE, false);
+
+    // 5. Link IRQ Routine and Start Playback
+    dma_set_irq0_channel_mask_enabled((1u << dma_chan_a) | (1u << dma_chan_b), true);
+    irq_set_exclusive_handler(DMA_IRQ_0, dma_handler);
+    irq_set_enabled(DMA_IRQ_0, true);
+
+    dma_channel_start(dma_chan_a);
+
+    while (1) {
+        __wfi(); // Enter low power mode until DMA requires buffer processing
+    }
+}
+
+Optimization Notes for RP2350Float Processing Acceleration: The Pico 2’s Cortex-M33 core features a single-cycle hardware floating-point unit (FPU). This makes the float casting, multiplication, and mixing stages in fill_audio_buffer incredibly fast, barely using any CPU time.Wavetable Interleaving Extension: If you want true independent Stereo (e.g., panning voices Left/Right), you can modify the struct to include a .pan variable and apply separate scale multipliers for the lower 16 bits and upper 16 bits when formatting the buffer[i] assignments.How would you like to handle note input for this layout? We could configure a MIDI-over-USB listener on Core 1, or implement an ADSR envelope generator to give the voices smooth volume attack and decay curves.
+
+-------------------------------
+Morph
+
+To morph between two different waveforms (for example, smooth-morphing from a Sine wave to a Sawtooth wave), we add a second layer of interpolation.Instead of just interpolating between neighboring samples of one table, the system calculates the interpolated value for Table A and Table B simultaneously. Then, it uses a morph factor (a value from 0.0f to 1.0f) to blend those two results together.
+
+        TABLE A (Sine) ──► Linear Interpolation ──┐
+                                                  ├──► Morph Blend (0.0 to 1.0) ──► Output
+        TABLE B (Saw)  ──► Linear Interpolation ──┘
+Here is the updated, high-performance C/C++ implementation for your Pico 2.1. Updated Main System Code (main.c)This updated code generates two distinct wavetables and adds a global morph_position variable. If morph_position is 0.0f, you hear a pure sine wave; if it is 1.0f, you hear a pure sawtooth wave; if it is 0.5f, you hear a perfect hybrid of both.
+
+#include <math.h>
+#include "pico/stdlib.h"
+#include "hardware/pio.h"
+#include "hardware/dma.h"
+#include "hardware/clocks.h"
+#include "audio_i2s.pio.h"
+
+#define DATA_PIN 18
+#define BCLK_PIN 16
+
+#define WAVETABLE_SIZE 2048
+#define WAVETABLE_MASK (WAVETABLE_SIZE - 1)
+#define BUFFER_SIZE     256
+#define MAX_OSCILLATORS   4
+
+typedef struct {
+    uint32_t phase_accumulator;
+    uint32_t phase_increment;
+    float volume;
+    bool active;
+} Oscillator;
+
+// 1. Two separate wavetables
+int16_t wavetable_A[WAVETABLE_SIZE]; // Sine Wave
+int16_t wavetable_B[WAVETABLE_SIZE]; // Sawtooth Wave
+
+uint32_t audio_buffer_0[BUFFER_SIZE];
+uint32_t audio_buffer_1[BUFFER_SIZE];
+Oscillator synth_voices[MAX_OSCILLATORS];
+
+// Global morph controller (0.0f = pure Table A, 1.0f = pure Table B)
+volatile float morph_position = 0.0f;
+
+int dma_chan_a;
+int dma_chan_b;
+
+void note_on(uint8_t voice_id, float frequency, float volume) {
+    if (voice_id >= MAX_OSCILLATORS) return;
+    synth_voices[voice_id].phase_increment = (uint32_t)((frequency * WAVETABLE_SIZE / 48000.0f) * 65536.0f);
+    synth_voices[voice_id].volume = volume;
+    synth_voices[voice_id].active = true;
+}
+
+// 2. Updated Processing Block with 2D Dual-Table Interpolation
+void fill_audio_buffer(uint32_t *buffer) {
+    // Snapshot the morph position locally for this buffer run
+    float current_morph = morph_position;
+
+    for (int i = 0; i < BUFFER_SIZE; i++) {
+        float mixed_sample = 0.0f;
+
+        for (int v = 0; v < MAX_OSCILLATORS; v++) {
+            if (!synth_voices[v].active) continue;
+
+            // Advance phase accumulator
+            synth_voices[v].phase_accumulator += synth_voices[v].phase_increment;
+
+            // Separate integer and fractional indices
+            uint32_t idx_integer = (synth_voices[v].phase_accumulator >> 16) & WAVETABLE_MASK;
+            uint32_t idx_next    = (idx_integer + 1) & WAVETABLE_MASK;
+            float fraction = (float)(synth_voices[v].phase_accumulator & 0xFFFF) / 65536.0f;
+
+            // --- Table A (Sine) Interpolation ---
+            float a_current = (float)wavetable_A[idx_integer];
+            float a_next    = (float)wavetable_A[idx_next];
+            float sample_A  = a_current + fraction * (a_next - a_current);
+
+            // --- Table B (Sawtooth) Interpolation ---
+            float b_current = (float)wavetable_B[idx_integer];
+            float b_next    = (float)wavetable_B[idx_next];
+            float sample_B  = b_current + fraction * (b_next - b_current);
+
+            // --- Cross-Table Morphing ---
+            // Blends linearly between sample_A and sample_B based on current_morph
+            float morphed_sample = sample_A + current_morph * (sample_B - sample_A);
+
+            // Apply voice volume
+            mixed_sample += morphed_sample * synth_voices[v].volume;
+        }
+
+        // Master hard-limiting clamp
+        if (mixed_sample > 32767.0f)  mixed_sample = 32767.0f;
+        if (mixed_sample < -32768.0f) mixed_sample = -32768.0f;
+
+        int16_t output_sample = (int16_t)mixed_sample;
+        buffer[i] = ((uint32_t)output_sample << 16) | (uint16_t)(output_sample & 0xFFFF);
+    }
+}
+
+void dma_handler() {
+    if (dma_hw->ints0 & (1u << dma_chan_a)) {
+        dma_hw->ints0 = (1u << dma_chan_a);
+        fill_audio_buffer(audio_buffer_0);
+    }
+    if (dma_hw->ints0 & (1u << dma_chan_b)) {
+        dma_hw->ints0 = (1u << dma_chan_b);
+        fill_audio_buffer(audio_buffer_1);
+    }
+}
+
+int main() {
+    stdio_init_all();
+
+    // 3. Initialize Table A (Sine Wave)
+    for (int i = 0; i < WAVETABLE_SIZE; i++) {
+        wavetable_A[i] = (int16_t)(32767.0f * sinf((2.0f * M_PI * i) / WAVETABLE_SIZE));
+    }
+
+    // 4. Initialize Table B (Sawtooth Wave)
+    for (int i = 0; i < WAVETABLE_SIZE; i++) {
+        // Generates a ramping waveform from -32767 to +32767
+        wavetable_B[i] = (int16_t)(-32767.0f + (65534.0f * (float)i / (float)WAVETABLE_SIZE));
+    }
+
+    // Initialize voice spaces
+    for (int v = 0; v < MAX_OSCILLATORS; v++) {
+        synth_voices[v].phase_accumulator = 0;
+        synth_voices[v].active = false;
+    }
+
+    // Play a standard C Major chord triad
+    note_on(0, 261.63f, 0.25f); // C4
+    note_on(1, 329.63f, 0.25f); // E4
+    note_on(2, 392.00f, 0.25f); // G4
+
+    // Prime audio buffers
+    fill_audio_buffer(audio_buffer_0);
+    fill_audio_buffer(audio_buffer_1);
+
+    // Standard Hardware & DMA Setup (Same as before)
+    PIO pio = pio0;
+    uint sm = pio_claim_unused_sm(pio, true);
+    uint offset = pio_add_program(pio, &audio_i2s_program);
+    float clk_div = (float)clock_get_hz(clk_sys) / 3072000.0f;
+    audio_i2s_program_init(pio, sm, offset, clk_div, DATA_PIN, BCLK_PIN);
+
+    dma_chan_a = dma_claim_unused_channel(true);
+    dma_chan_b = dma_claim_unused_channel(true);
+
+    dma_channel_config c_a = dma_channel_get_default_config(dma_chan_a);
+    channel_config_set_transfer_data_size(&c_a, DMA_SIZE_32);
+    channel_config_set_read_increment(&c_a, true);
+    channel_config_set_write_increment(&c_a, false);
+    channel_config_set_dreq(&c_a, pio_get_dreq(pio, sm, true));
+    channel_config_set_chain_to(&c_a, dma_chan_b);
+    dma_channel_configure(dma_chan_a, &c_a, &pio->txf[sm], audio_buffer_0, BUFFER_SIZE, false);
+
+    dma_channel_config c_b = dma_channel_get_default_config(dma_chan_b);
+    channel_config_set_transfer_data_size(&c_b, DMA_SIZE_32);
+    channel_config_set_read_increment(&c_b, true);
+    channel_config_set_write_increment(&c_b, false);
+    channel_config_set_dreq(&c_b, pio_get_dreq(pio, sm, true));
+    channel_config_set_chain_to(&c_b, dma_chan_a);
+    dma_channel_configure(dma_chan_b, &c_b, &pio->txf[sm], audio_buffer_1, BUFFER_SIZE, false);
+
+    dma_set_irq0_channel_mask_enabled((1u << dma_chan_a) | (1u << dma_chan_b), true);
+    irq_set_exclusive_handler(DMA_IRQ_0, dma_handler);
+    irq_set_enabled(DMA_IRQ_0, true);
+
+    dma_channel_start(dma_chan_a);
+
+    // 5. Main Runtime loop: Automatically cycle the morph state over time
+    float time = 0.0f;
+    while (1) {
+        // Use a low-frequency sine formula to drift the morph value between 0.0 and 1.0
+        morph_position = (sinf(time) + 1.0f) * 0.5f;
+
+        time += 0.01f;
+        sleep_ms(10); // Update the target waveform shape every 10 milliseconds
+    }
+}
+
+Even though we doubled the memory lookups (reading 4 points from memory instead of 2 per sample frame), the RP2350's Dual-Core Cortex-M33 easily keeps up.Because we offloaded all actual streaming to the DMA hardware, Core 0 handles this math comfortably inside the interrupt loop, using only a tiny fraction of its total processing overhead.Would you like to build an LFO (Low Frequency Oscillator) to modulate this morph parameter automatically, or would you like to link a potentiometer (via ADC) to control the morph position by hand?
+
+-----------------------------------------------
+
+To expand your synthesizer into a fully playable instrument on the Pico 2 (RP2350), we will delegate tasks across both processor cores:Core 0: Handles the timing-critical DMA interrupts and processes the raw mathematical synthesis (mixing, linear interpolation, cross-table morphing, and active ADSR amplitude scaling).Core 1: Dedicated to listening for incoming USB MIDI messages (using the TinyUSB stack natively supported by the Pico SDK). It acts as the note scheduler, converting MIDI Note On/Off commands into active frequencies and triggering state envelopes.1. Conceptual Design of the ArchitectureTinyUSB Code IntegrationTo enable USB MIDI, ensure your project's tusb_config.h configuration has #define CFG_TUD_MIDI 1 enabled, and ensure you link tinyusb_device and tinyusb_board inside your CMakeLists.txt build configuration.The ADSR State MachineEach active voice maps to a State Machine passing through 5 distinct enum stages: IDLE, ATTACK, DECAY, SUSTAIN, and RELEASE. Volume changes step incrementally frame-by-frame toward a target value to avoid popping artifacts.
+
+
+ Gain Scale (1.0)
+     ▲          ● (Peak Amplitude)
+     │         / \
+     │        /   \
+     │       /     \_______ ● (Sustain Level)
+     │      /              │ \
+     │     /               │  \
+     └────●────────────────┴───●──────► Time
+        IDLE   ATTACK DECAY  SUSTAIN  RELEASE
+
+
+
+#include <math.h>
+#include "pico/stdlib.h"
+#include "pico/multicore.h"
+#include "hardware/pio.h"
+#include "hardware/dma.h"
+#include "hardware/clocks.h"
+#include "tusb.h"
+#include "audio_i2s.pio.h"
+
+#define DATA_PIN 18
+#define BCLK_PIN 16
+
+#define WAVETABLE_SIZE 2048
+#define WAVETABLE_MASK (WAVETABLE_SIZE - 1)
+#define BUFFER_SIZE     256
+#define MAX_OSCILLATORS   4
+
+// ADSR State Definitions
+typedef enum {
+    STATE_IDLE,
+    STATE_ATTACK,
+    STATE_DECAY,
+    STATE_SUSTAIN,
+    STATE_RELEASE
+} ADSR_State;
+
+// Configuration variables for the Envelope (Value matches per-sample increment)
+// At 48kHz, an increment of 0.001f takes roughly 1000 samples (~20.8ms) to climb 0.0 to 1.0
+typedef struct {
+    float attack_rate;   // Step added per sample during Attack
+    float decay_rate;    // Step subtracted per sample during Decay
+    float sustain_level; // Target volume level held during Sustain [0.0 to 1.0]
+    float release_rate;  // Step subtracted per sample during Release
+} ADSR_Envelope;
+
+typedef struct {
+    uint32_t phase_accumulator;
+    uint32_t phase_increment;
+    float base_volume;       // Maximum note velocity volume
+    float current_envelope;  // Current calculated scaling volume [0.0 to 1.0]
+    uint8_t midi_note;       // Track active MIDI note number to handle target Note Offs
+    ADSR_State adsr_state;
+    bool active;
+} Oscillator;
+
+// Global System Shared Variables
+int16_t wavetable_A[WAVETABLE_SIZE];
+int16_t wavetable_B[WAVETABLE_SIZE];
+uint32_t audio_buffer_0[BUFFER_SIZE];
+uint32_t audio_buffer_1[BUFFER_SIZE];
+
+// Volatile protections prevent cross-core optimization cache drops
+volatile Oscillator synth_voices[MAX_OSCILLATORS];
+volatile float morph_position = 0.5f;
+
+// Default shared musical configuration
+ADSR_Envelope global_adsr = {
+    .attack_rate = 0.0005f,   // Responsive curve up
+    .decay_rate = 0.0002f,    // Smooth slide down
+    .sustain_level = 0.60f,   // Steady middle sustain profile
+    .release_rate = 0.0003f   // Gradual ring out
+};
+
+int dma_chan_a;
+int dma_chan_b;
+
+// Helper to convert MIDI pitch codes to raw target frequencies
+float midi_note_to_freq(uint8_t note) {
+    return 440.0f * powf(2.0f, ((float)note - 69.0f) / 12.0f);
+}
+
+// Global Core 1 USB Execution Logic
+void core1_entry() {
+    tusb_init(); // Initialize the USB device stack on Core 1
+
+    while (1) {
+        tud_task(); // Maintain TinyUSB device background state routines
+
+        // Check for incoming USB MIDI Packets
+        if (tud_midi_available()) {
+            uint8_t packet[4];
+            if (tud_midi_packet_read(packet)) {
+                uint8_t message_type = packet[1] & 0xF0;
+                uint8_t note         = packet[2];
+                uint8_t velocity     = packet[3];
+
+                if (message_type == 0x90 && velocity > 0) { // Note On Message
+                    // Find a free voice slot or override an idle voice
+                    int target_voice = -1;
+                    for (int v = 0; v < MAX_OSCILLATORS; v++) {
+                        if (synth_voices[v].adsr_state == STATE_IDLE) {
+                            target_voice = v;
+                            break;
+                        }
+                    }
+                    // If everything is occupied, steal Voice 0 (basic voice robbing mechanism)
+                    if (target_voice == -1) target_voice = 0;
+
+                    // Configure voice properties
+                    synth_voices[target_voice].phase_increment = (uint32_t)((midi_note_to_freq(note) * WAVETABLE_SIZE / 48000.0f) * 65536.0f);
+                    synth_voices[target_voice].base_volume = (float)velocity / 127.0f;
+                    synth_voices[target_voice].midi_note = note;
+                    synth_voices[target_voice].adsr_state = STATE_ATTACK;
+                    synth_voices[target_voice].active = true;
+
+                } else if (message_type == 0x80 || (message_type == 0x90 && velocity == 0)) { // Note Off Message
+                    // Map Note Off to the specific oscillator tracking that pitch
+                    for (int v = 0; v < MAX_OSCILLATORS; v++) {
+                        if (synth_voices[v].active && synth_voices[v].midi_note == note) {
+                            synth_voices[v].adsr_state = STATE_RELEASE;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Synthesis Routine Executed on Core 0 via Interrupts
+void fill_audio_buffer(uint32_t *buffer) {
+    float current_morph = morph_position;
+
+    for (int i = 0; i < BUFFER_SIZE; i++) {
+        float mixed_sample = 0.0f;
+
+        for (int v = 0; v < MAX_OSCILLATORS; v++) {
+            if (!synth_voices[v].active) continue;
+
+            // --- 1. Process ADSR State Envelope Math ---
+            switch (synth_voices[v].adsr_state) {
+                case STATE_ATTACK:
+                    synth_voices[v].current_envelope += global_adsr.attack_rate;
+                    if (synth_voices[v].current_envelope >= 1.0f) {
+                        synth_voices[v].current_envelope = 1.0f;
+                        synth_voices[v].adsr_state = STATE_DECAY;
+                    }
+                    break;
+                case STATE_DECAY:
+                    synth_voices[v].current_envelope -= global_adsr.decay_rate;
+                    if (synth_voices[v].current_envelope <= global_adsr.sustain_level) {
+                        synth_voices[v].current_envelope = global_adsr.sustain_level;
+                        synth_voices[v].adsr_state = STATE_SUSTAIN;
+                    }
+                    break;
+                case STATE_SUSTAIN:
+                    // Stay at fixed sustain level until Core 1 triggers STATE_RELEASE
+                    synth_voices[v].current_envelope = global_adsr.sustain_level;
+                    break;
+                case STATE_RELEASE:
+                    synth_voices[v].current_envelope -= global_adsr.release_rate;
+                    if (synth_voices[v].current_envelope <= 0.0f) {
+                        synth_voices[v].current_envelope = 0.0f;
+                        synth_voices[v].adsr_state = STATE_IDLE;
+                        synth_voices[v].active = false; // Turn off voice processing completely
+                    }
+                    break;
+                case STATE_IDLE:
+                default:
+                    synth_voices[v].current_envelope = 0.0f;
+                    break;
+            }
+
+            if (synth_voices[v].adsr_state == STATE_IDLE) continue;
+
+            // --- 2. Advanced Wavetable Indices Accumulation ---
+            synth_voices[v].phase_accumulator += synth_voices[v].phase_increment;
+            uint32_t idx_integer = (synth_voices[v].phase_accumulator >> 16) & WAVETABLE_MASK;
+            uint32_t idx_next    = (idx_integer + 1) & WAVETABLE_MASK;
+            float fraction = (float)(synth_voices[v].phase_accumulator & 0xFFFF) / 65536.0f;
+
+            // Linear interpolation Table A
+            float sample_A  = (float)wavetable_A[idx_integer] + fraction * ((float)wavetable_A[idx_next] - (float)wavetable_A[idx_integer]);
+            // Linear interpolation Table B
+            float sample_B  = (float)wavetable_B[idx_integer] + fraction * ((float)wavetable_B[idx_next] - (float)wavetable_B[idx_integer]);
+
+            // Cross-Table Shape Morphing
+            float morphed_sample = sample_A + current_morph * (sample_B - sample_A);
+
+            // Scaled Volume output = (Base Velocity * Envelope Position)
+            float total_gain = synth_voices[v].base_volume * synth_voices[v].current_envelope;
+            mixed_sample += morphed_sample * total_gain;
+        }
+
+        // Master hard-limiting clamp
+        if (mixed_sample > 32767.0f)  mixed_sample = 32767.0f;
+        if (mixed_sample < -32768.0f) mixed_sample = -32768.0f;
+
+        int16_t output_sample = (int16_t)mixed_sample;
+        buffer[i] = ((uint32_t)output_sample << 16) | (uint16_t)(output_sample & 0xFFFF);
+    }
+}
+
+// DMA Interleaved Callbacks (Core 0 context)
+void dma_handler() {
+    if (dma_hw->ints0 & (1u << dma_chan_a)) {
+        dma_hw->ints0 = (1u << dma_chan_a);
+        fill_audio_buffer(audio_buffer_0);
+    }
+    if (dma_hw->ints0 & (1u << dma_chan_b)) {
+        dma_hw->ints0 = (1u << dma_chan_b);
+        fill_audio_buffer(audio_buffer_1);
+    }
+}
+
+int main() {
+    stdio_init_all();
+
+    // Waveform Definitions
+    for (int i = 0; i < WAVETABLE_SIZE; i++) {
+        wavetable_A[i] = (int16_t)(32767.0f * sinf((2.0f * M_PI * i) / WAVETABLE_SIZE));
+        wavetable_B[i] = (int16_t)(-32767.0f + (65534.0f * (float)i / (float)WAVETABLE_SIZE));
+    }
+
+    // Initialize all variables to safe start metrics
+    for (int v = 0; v < MAX_OSCILLATORS; v++) {
+        synth_voices[v].phase_accumulator = 0;
+        synth_voices[v].current_envelope = 0.0f;
+        synth_voices[v].adsr_state = STATE_IDLE;
+        synth_voices[v].active = false;
+    }
+
+    // Launch Core 1 context immediately to intercept USB MIDI packets
+    multicore_launch_core1(core1_entry);
+
+    // Baseline buffer prefill prior to launching I2S clock lines
+    fill_audio_buffer(audio_buffer_0);
+    fill_audio_buffer(audio_buffer_1);
+
+    // Standard Hardware Initialization
+    PIO pio = pio0;
+    uint sm = pio_claim_unused_sm(pio, true);
+    uint offset = pio_add_program(pio, &audio_i2s_program);
+    float clk_div = (float)clock_get_hz(clk_sys) / 3072000.0f;
+    audio_i2s_program_init(pio, sm, offset, clk_div, DATA_PIN, BCLK_PIN);
+
+    // Chained Audio Direct Memory Access Assignments
+    dma_chan_a = dma_claim_unused_channel(true);
+    dma_chan_b = dma_claim_unused_channel(true);
+
+    dma_channel_config c_a = dma_channel_get_default_config(dma_chan_a);
+    channel_config_set_transfer_data_size(&c_a, DMA_SIZE_32);
+    channel_config_set_read_increment(&c_a, true);
+    channel_config_set_write_increment(&c_a, false);
+
+    channel_config_set_dreq(&c_a, pio_get_dreq(pio, sm, true));channel_config_set_chain_to(&c_a, dma_chan_b);dma_channel_configure(dma_chan_a, &c_a, &pio->txf[sm], audio_buffer_0, BUFFER_SIZE, false);dma_channel_config c_b = dma_channel_get_default_config(dma_chan_b);channel_config_set_transfer_data_size(&c_b, DMA_SIZE_32);channel_config_set_read_increment(&c_b, true);channel_config_set_write_increment(&c_b, false);channel_config_set_dreq(&c_b, pio_get_dreq(pio, sm, true));channel_config_set_chain_to(&c_b, dma_chan_a);dma_channel_configure(dma_chan_b, &c_b, &pio->txf[sm], audio_buffer_1, BUFFER_SIZE, false);dma_set_irq0_channel_mask_enabled((1u << dma_chan_a) | (1u << dma_chan_b), true);irq_set_exclusive_handler(DMA_IRQ_0, dma_handler);irq_set_enabled(DMA_IRQ_0, true);dma_channel_start(dma_chan_a);while (1) {__wfi(); // Core 0 goes to sleep, awakening solely to render audio buffers}}
+
+### 🔍 Core Features of this Setup
+
+1.  **Asynchronous Handling**: When you strike a key on your MIDI keyboard, Core 1 immediately catches the packet, assigns it to a voice tracking channel, and transitions that voice to `STATE_ATTACK`. There is no calculation hitch or sound jitter because Core 0 handles synthesis independently.
+2.  **No Clicking Noise**: The envelope acts as a master variable scaling multiplier (`total_gain`). When a note ends, shifting instantly to `STATE_RELEASE` ensures the sound scales down to zero smoothly instead of snapping shut instantly.
+3.  **Low Latency**: With a `BUFFER_SIZE` set to 256 samples running at 48kHz, the system calculates and delivers audio frames approximately every **5.3 milliseconds**, creating a highly responsive musical typing instrument.
+
+Would you like to introduce an **LFO (Low Frequency Oscillator)** to modulate the filter or morph parameter over time, or add a **resonant low-pass filter** to shape the output tone?
+
+--------------------------
+
+To complete this synthesizer engine, we will add a Low-Frequency Oscillator (LFO) and a Resonant Low-Pass Filter to Core 0's synthesis loop.To ensure the filter performs well at 48kHz, we will implement a Virtual Analog State Variable Filter (Chamberlin SVF). This filter structure is mathematically stable, highly efficient on the Cortex-M33, and gives you simultaneous Low-Pass, High-Pass, and Band-Pass outputs.How the Components InteractThe LFO runs at a low frequency (e.g., 3 Hz) and generates a slow sine wave between 0.0f and 1.0f.The Morph and Filter Modulation: This LFO value automatically modulates both the morph_position and the filter's cutoff frequency over time.The Filter: The summed voice mix passes through the Chamberlin SVF before being sent to the I2S audio buffer.
+
+#include <math.h>
+#include "pico/stdlib.h"
+#include "pico/multicore.h"
+#include "hardware/pio.h"
+#include "hardware/dma.h"
+#include "hardware/clocks.h"
+#include "tusb.h"
+#include "audio_i2s.pio.h"
+
+#define DATA_PIN 18
+#define BCLK_PIN 16
+
+#define WAVETABLE_SIZE 2048
+#define WAVETABLE_MASK (WAVETABLE_SIZE - 1)
+#define BUFFER_SIZE     256
+#define MAX_OSCILLATORS   4
+
+typedef enum {
+    STATE_IDLE,
+    STATE_ATTACK,
+    STATE_DECAY,
+    STATE_SUSTAIN,
+    STATE_RELEASE
+} ADSR_State;
+
+typedef struct {
+    float attack_rate;
+    float decay_rate;
+    float sustain_level;
+    float release_rate;
+} ADSR_Envelope;
+
+typedef struct {
+    uint32_t phase_accumulator;
+    uint32_t phase_increment;
+    float base_volume;
+    float current_envelope;
+    uint8_t midi_note;
+    ADSR_State adsr_state;
+    bool active;
+} Oscillator;
+
+// --- Filter State Variables ---
+typedef struct {
+    float low;       // Low-pass integrator node
+    float band;      // Band-pass integrator node
+    float cutoff;    // Cutoff factor (calculated from frequency)
+    float resonance; // Damping factor (1.0 = sharp resonance, 0.0 = none)
+} Chamberlin_SVF;
+
+// Global System Variables
+int16_t wavetable_A[WAVETABLE_SIZE];
+int16_t wavetable_B[WAVETABLE_SIZE];
+uint32_t audio_buffer_0[BUFFER_SIZE];
+uint32_t audio_buffer_1[BUFFER_SIZE];
+
+volatile Oscillator synth_voices[MAX_OSCILLATORS];
+volatile float morph_position = 0.5f;
+
+// --- LFO State Variables ---
+uint32_t lfo_phase_accumulator = 0;
+uint32_t lfo_phase_increment = 0; // Determines LFO rate
+
+Chamberlin_SVF synth_filter;
+
+ADSR_Envelope global_adsr = {
+    .attack_rate = 0.0005f,
+    .decay_rate = 0.0002f,
+    .sustain_level = 0.60f,
+    .release_rate = 0.0003f
+};
+
+int dma_chan_a;
+int dma_chan_b;
+
+float midi_note_to_freq(uint8_t note) {
+    return 440.0f * powf(2.0f, ((float)note - 69.0f) / 12.0f);
+}
+
+// Configures the LFO frequency (e.g., 3.0Hz)
+void set_lfo_frequency(float hz) {
+    // Standard phase accumulator step based on 48kHz sample rate
+    lfo_phase_increment = (uint32_t)((hz * WAVETABLE_SIZE / 48000.0f) * 65536.0f);
+}
+
+// Core 1: Background USB MIDI Polling
+void core1_entry() {
+    tusb_init();
+    while (1) {
+        tud_task();
+        if (tud_midi_available()) {
+            uint8_t packet[4];
+            if (tud_midi_packet_read(packet)) {
+                uint8_t message_type = packet[1] & 0xF0;
+                uint8_t note         = packet[2];
+                uint8_t velocity     = packet[3];
+
+                if (message_type == 0x90 && velocity > 0) {
+                    int target_voice = -1;
+                    for (int v = 0; v < MAX_OSCILLATORS; v++) {
+                        if (synth_voices[v].adsr_state == STATE_IDLE) {
+                            target_voice = v;
+                            break;
+                        }
+                    }
+                    if (target_voice == -1) target_voice = 0;
+
+                    synth_voices[target_voice].phase_increment = (uint32_t)((midi_note_to_freq(note) * WAVETABLE_SIZE / 48000.0f) * 65536.0f);
+                    synth_voices[target_voice].base_volume = (float)velocity / 127.0f;
+                    synth_voices[target_voice].midi_note = note;
+                    synth_voices[target_voice].adsr_state = STATE_ATTACK;
+                    synth_voices[target_voice].active = true;
+
+                } else if (message_type == 0x80 || (message_type == 0x90 && velocity == 0)) {
+                    for (int v = 0; v < MAX_OSCILLATORS; v++) {
+                        if (synth_voices[v].active && synth_voices[v].midi_note == note) {
+                            synth_voices[v].adsr_state = STATE_RELEASE;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Core 0: Digital Signal Processing Loop
+void fill_audio_buffer(uint32_t *buffer) {
+    for (int i = 0; i < BUFFER_SIZE; i++) {
+
+        // --- 1. Advance LFO & Compute Modulation Value ---
+        lfo_phase_accumulator += lfo_phase_increment;
+        uint32_t lfo_idx = (lfo_phase_accumulator >> 16) & WAVETABLE_MASK;
+        // Read a floating-point representation from the Table A Sine wave [-1.0 to 1.0]
+        float lfo_raw = (float)wavetable_A[lfo_idx] / 32768.0f;
+        // Normalize LFO output to a clean [0.0f to 1.0f] modulation range
+        float lfo_mod = (lfo_raw + 1.0f) * 0.5f;
+
+        // Dynamic Modulations: Modulate both morphing and filter cutoff using the LFO
+        float current_morph = lfo_mod;
+
+        // Base filter cutoff modulated by LFO (maps to a safe coefficient range)
+        float target_cutoff = 0.05f + (lfo_mod * 0.40f);
+        synth_filter.cutoff = target_cutoff;
+
+        float mixed_sample = 0.0f;
+
+        // --- 2. Sum Oscillators and Process ADSR ---
+        for (int v = 0; v < MAX_OSCILLATORS; v++) {
+            if (!synth_voices[v].active) continue;
+
+            switch (synth_voices[v].adsr_state) {
+                case STATE_ATTACK:
+                    synth_voices[v].current_envelope += global_adsr.attack_rate;
+                    if (synth_voices[v].current_envelope >= 1.0f) {
+                        synth_voices[v].current_envelope = 1.0f;
+                        synth_voices[v].adsr_state = STATE_DECAY;
+                    }
+                    break;
+                case STATE_DECAY:
+                    synth_voices[v].current_envelope -= global_adsr.decay_rate;
+                    if (synth_voices[v].current_envelope <= global_adsr.sustain_level) {
+                        synth_voices[v].current_envelope = global_adsr.sustain_level;
+                        synth_voices[v].adsr_state = STATE_SUSTAIN;
+                    }
+                    break;
+                case STATE_SUSTAIN:
+                    synth_voices[v].current_envelope = global_adsr.sustain_level;
+                    break;
+                case STATE_RELEASE:
+                    synth_voices[v].current_envelope -= global_adsr.release_rate;
+                    if (synth_voices[v].current_envelope <= 0.0f) {
+                        synth_voices[v].current_envelope = 0.0f;
+                        synth_voices[v].adsr_state = STATE_IDLE;
+                        synth_voices[v].active = false;
+                    }
+                    break;
+                default: break;
+            }
+
+            if (synth_voices[v].adsr_state == STATE_IDLE) continue;
+
+            synth_voices[v].phase_accumulator += synth_voices[v].phase_increment;
+            uint32_t idx_integer = (synth_voices[v].phase_accumulator >> 16) & WAVETABLE_MASK;
+            uint32_t idx_next    = (idx_integer + 1) & WAVETABLE_MASK;
+            float fraction = (float)(synth_voices[v].phase_accumulator & 0xFFFF) / 65536.0f;
+
+            float sample_A  = (float)wavetable_A[idx_integer] + fraction * ((float)wavetable_A[idx_next] - (float)wavetable_A[idx_integer]);
+            float sample_B  = (float)wavetable_B[idx_integer] + fraction * ((float)wavetable_B[idx_next] - (float)wavetable_B[idx_integer]);
+
+            float morphed_sample = sample_A + current_morph * (sample_B - sample_A);
+            mixed_sample += morphed_sample * (synth_voices[v].base_volume * synth_voices[v].current_envelope);
+        }
+
+        // --- 3. Chamberlin State Variable Filter Implementation ---
+        // Calculate high-pass component from input and existing node positions
+        float high = mixed_sample - synth_filter.low - (synth_filter.resonance * synth_filter.band);
+
+        // Integrate high-pass into band-pass node
+        synth_filter.band += synth_filter.cutoff * high;
+
+        // Integrate band-pass into low-pass node
+        synth_filter.low += synth_filter.cutoff * synth_filter.band;
+
+        // Target the low-pass node as our filtered audio output
+        float filtered_output = synth_filter.low;
+
+        // Master hard-limiting clamp
+        if (filtered_output > 32767.0f)  filtered_output = 32767.0f;
+        if (filtered_output < -32768.0f) filtered_output = -32768.0f;
+
+        int16_t output_sample = (int16_t)filtered_output;
+        buffer[i] = ((uint32_t)output_sample << 16) | (uint16_t)(output_sample & 0xFFFF);
+    }
+}
+
+void dma_handler() {
+    if (dma_hw->ints0 & (1u << dma_chan_a)) {
+        dma_hw->ints0 = (1u << dma_chan_a);
+        fill_audio_buffer(audio_buffer_0);
+    }
+    if (dma_hw->ints0 & (1u << dma_chan_b)) {
+        dma_hw->ints0 = (1u << dma_chan_b);
+        fill_audio_buffer(audio_buffer_1);
+    }
+}
+
+int main() {
+    stdio_init_all();
+
+    // Waveform Generation
+    for (int i = 0; i < WAVETABLE_SIZE; i++) {
+        wavetable_A[i] = (int16_t)(32767.0f * sinf((2.0f * M_PI * i) / WAVETABLE_SIZE));
+        wavetable_B[i] = (int16_t)(-32767.0f + (65534.0f * (float)i / (float)WAVETABLE_SIZE));
+    }
+
+    // Initialize Filter parameters
+    synth_filter.low = 0.0f;
+    synth_filter.band = 0.0f;
+    synth_filter.cutoff = 0.1f;
+    synth_filter.resonance = 0.25f; // Values closer to 0.0f produce higher resonance sharpness
+
+    // Configure LFO Rate (e.g., 3.5 Hz sweeping speed)
+    set_lfo_frequency(3.5f);
+
+    for (int v = 0; v < MAX_OSCILLATORS; v++) {
+        synth_voices[v].phase_accumulator = 0;
+        synth_voices[v].current_envelope = 0.0f;
+        synth_voices[v].adsr_state = STATE_IDLE;
+        synth_voices[v].active = false;
+    }
+
+    multicore_launch_core1(core1_entry);
+
+    fill_audio_buffer(audio_buffer_0);
+    fill_audio_buffer(audio_buffer_1);
+
+    PIO pio = pio0;
+    uint sm = pio_claim_unused_sm(pio, true);
+    uint offset = pio_add_program(pio, &audio_i2s_program);
+    float clk_div = (float)clock_get_hz(clk_sys) / 3072000.0f;
+    audio_i2s_program_init(pio, sm, offset, clk_div, DATA_PIN, BCLK_PIN);
+
+    dma_chan_a = dma_claim_unused_channel(true);
+    dma_chan_b = dma_claim_unused_channel(true);
+
+    dma_channel_config c_a = dma_channel_get_default_config(dma_chan_a);
+
+
+    channel_config_set_transfer_data_size(&c_a, DMA_SIZE_32);channel_config_set_read_increment(&c_a, true);channel_config_set_write_increment(&c_a, false);channel_config_set_dreq(&c_a, pio_get_dreq(pio, sm, true));channel_config_set_chain_to(&c_a, dma_chan_b);dma_channel_configure(dma_chan_a, &c_a, &pio->txf[sm], audio_buffer_0, BUFFER_SIZE, false);dma_channel_config c_b = dma_channel_get_default_config(dma_chan_b);channel_config_set_transfer_data_size(&c_b, DMA_SIZE_32);channel_config_set_read_increment(&c_b, true);channel_config_set_write_increment(&c_b, false);channel_config_set_dreq(&c_b, pio_get_dreq(pio, sm, true));channel_config_set_chain_to(&c_b, dma_chan_a);dma_channel_configure(dma_chan_b, &c_b, &pio->txf[sm], audio_buffer_1, BUFFER_SIZE, false);dma_set_irq0_channel_mask_enabled((1u << dma_chan_a) | (1u << dma_chan_b), true);irq_set_exclusive_handler(DMA_IRQ_0, dma_handler);irq_set_enabled(DMA_IRQ_0, true);dma_channel_start(dma_chan_a);while (1) {__wfi();}}
+
+    --
+
+### 🎛️ Filter Tweaking Guide
+* **Cutoff Limits**: The `target_cutoff` assignment limits the filter between `0.05f` and `0.45f`. For safety in the Chamberlin architecture, keep this cutoff factor below `0.5f` to prevent the filter loop from self-oscillating into mathematical infinity.
+* **Resonance Control**: Modifying `synth_filter.resonance` adjusts the sharpness of the filter peak. A value of `0.1f` yields a highly resonant, whistling sweep, while `1.0f` dampens it down completely for a smooth, transparent sweep.
+
+

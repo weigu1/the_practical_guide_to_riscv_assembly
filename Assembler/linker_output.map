@@ -1,0 +1,363 @@
+
+Merging object attributes
+
+
+There are no discarded input sections
+
+Memory Configuration
+
+Name             Origin             Length             Attributes
+FLASH            0x10000000         0x00400000         xr
+RAM              0x20000000         0x00080000         xrw
+SCRATCH_X        0x20080000         0x00001000         xrw
+SCRATCH_Y        0x20081000         0x00001000         xrw
+*default*        0x00000000         0xffffffff
+
+Linker script and memory map
+
+
+.text           0x10000000     0x32bc
+                0x10000000                        __text_start = .
+ *(.text*)
+ .text          0x10000000     0x32ba 13_pico2mcwo/13_pico2mcwo.o
+                0x10000020                sub64
+                0x10000048                div64_by_1000
+                0x10000088                delay_ms
+                0x100000b4                delay_us_t0
+                0x100000da                delay_ms_t0
+                0x10000108                init_gpio_out
+                0x10000120                gpio_set_ctrl_funcsel
+                0x10000142                gpio_set_output
+                0x10000164                gpio_set_oeover
+                0x10000194                gpio_clr_pad_iso
+                0x100001b6                gpio_set_high
+                0x100001d6                gpio_set_low
+                0x100001f8                gpio_toggle
+                0x1000021a                gpio_toggle_loop
+                0x10000242                gpio_set_function
+                0x1000025a                gpio_set_pad_input
+                0x10000280                init_gpio_in
+                0x100002a8                gpio_set_input
+                0x100002ca                gpio_set_pu_pd
+                0x10000302                gpio_in_read
+                0x10000322                init_gpio_adc
+                0x10000342                gpio_clr_din_dout
+                0x10000368                gpio_set_drive
+                0x1000039c                gpio_set_slewrate
+                0x100003cc                gpio_set_schmitt
+                0x100003fe                gpio_set_int
+                0x10000422                gpio_clr_int
+                0x10000446                gpio_int_ack
+                0x1000046a                gpio_int_calc
+                0x100004a0                init_clocks
+                0x100004b4                init_clocks_oc
+                0x100004c8                init_xosc
+                0x10000536                init_pll_sys
+                0x100005a6                init_pll_sys_oc
+                0x10000630                init_pll_usb
+                0x100006b8                init_peri_clk
+                0x100006ee                init_adc_clk
+                0x10000722                clk_to_gpio15
+                0x10000768                handle_resets_gpio
+                0x1000077c                handle_reset_pll_sys
+                0x1000078e                handle_reset_pll_usb
+                0x100007a0                handle_reset_uart0
+                0x100007b4                handle_reset_uart1
+                0x100007c8                handle_reset_adc
+                0x100007da                handle_reset_timer0
+                0x100007ee                handle_reset_timer1
+                0x10000802                handle_reset_pwm
+                0x10000814                handle_reset_dma
+                0x10000826                handle_reset_pio0
+                0x1000083c                handle_reset_pio1
+                0x1000084e                handle_reset_pio2
+                0x10000860                set_clr_resets
+                0x1000089c                init_uart0
+                0x1000090e                uart0_clr_rx_fifo
+                0x10000938                uart0_read_byte
+                0x1000095c                uart0_write_byte
+                0x10000982                uart0_println
+                0x10000994                uart0_printsp
+                0x100009a8                uart0_printus
+                0x100009bc                uart0_print_string
+                0x100009da                uart0_println_string
+                0x100009ee                uart0_print_byte_hex
+                0x10000a18                uart0_println_byte_hex
+                0x10000a2c                uart0_print_2byte_hex
+                0x10000a4e                uart0_println_2byte_hex
+                0x10000a62                uart0_print_4byte_hex
+                0x10000a86                uart0_println_4byte_hex
+                0x10000a9a                uart0_print_byte
+                0x10000ada                uart0_println_byte
+                0x10000aee                uart0_print_2byte
+                0x10000b2e                uart0_println_2byte
+                0x10000b42                uart0_print_4byte
+                0x10000b6c                uart0_println_4byte
+                0x10000b80                uart0_println_mem_hex
+                0x10000bdc                uart0_println_mem_4b_hex
+                0x10000c36                uart0_println_mem_2b_hex
+                0x10000c90                uart0_read_ascii_word
+                0x10000cc8                uart0_terminal
+                0x10000d58                uart0_set_rx_int
+                0x10000d76                uart0_clr_rx_int
+                0x10000d94                uart0_enable_fifo
+                0x10000db2                uart0_disable_fifo
+                0x10000dd0                init_uart1
+                0x10000e44                uart1_clr_rx_fifo
+                0x10000e6e                uart1_read_byte
+                0x10000e92                uart1_write_byte
+                0x10000eb8                uart1_println
+                0x10000eca                uart1_printsp
+                0x10000ede                uart1_printus
+                0x10000ef2                uart1_print_string
+                0x10000f10                uart1_println_string
+                0x10000f24                uart1_print_byte_hex
+                0x10000f4a                uart1_println_byte_hex
+                0x10000f5e                uart1_print_2byte_hex
+                0x10000f80                uart1_println_2byte_hex
+                0x10000f94                uart1_print_4byte_hex
+                0x10000fb8                uart1_println_4byte_hex
+                0x10000fcc                uart1_print_byte
+                0x1000100c                uart1_println_byte
+                0x10001020                uart1_print_2byte
+                0x10001060                uart1_println_2byte
+                0x10001074                uart1_print_4byte
+                0x1000109e                uart1_println_4byte
+                0x100010b2                uart1_println_mem_hex
+                0x1000110e                uart1_println_mem_4b_hex
+                0x10001168                uart1_println_mem_2b_hex
+                0x100011c2                uart1_read_ascii_word
+                0x100011fa                uart1_terminal
+                0x1000128a                uart1_set_rx_int
+                0x100012a8                uart1_clr_rx_int
+                0x100012c6                uart1_enable_fifo
+                0x100012e4                uart1_disable_fifo
+                0x10001302                nibble_2_ascii_hex
+                0x1000131c                asciihex_2_dec
+                0x1000136a                uart0_term_addr
+                0x1000139c                uart1_term_addr
+                0x100013c6                uart1_print_meiea
+                0x100013fc                uart1_print_meipa
+                0x10001432                uart1_print_meipra
+                0x100014c2                uart1_print_irqsum_p0_s
+                0x100014ec                uart1_print_p0_ints
+                0x10001528                uart1_println_resets
+                0x10001544                init_adc
+                0x1000156e                adc_select_input
+                0x1000159a                adc_read_once
+                0x100015ce                adc_start_free
+                0x100015e8                adc_read_free
+                0x10001604                adc_temp_on
+                0x1000161e                adc_temp_off
+                0x10001638                adc_val_change
+                0x10001674                adc_val_change_128
+                0x100016be                adc_val_change_64
+                0x10001708                adc_val_change_8
+                0x10001752                adc_voltage_mV
+                0x10001770                adc_calc_temp
+                0x100017b4                init_3_timers
+                0x100017cc                init_timer0
+                0x100017dc                timer0_set_tick
+                0x1000180c                timer0_clr
+                0x1000182c                micros_32
+                0x10001842                micros_64
+                0x10001860                millis_32
+                0x1000187e                millis_64
+                0x100018a0                init_timer1
+                0x100018b0                timer1_set_tick
+                0x100018e6                init_timerr
+                0x100018f2                timerr_set_tick
+                0x10001936                timerr_set_fs
+                0x10001958                timerr_read
+                0x10001988                timerr_write
+                0x100019ae                timerr_clr
+                0x100019ca                timerr_write_cmp
+                0x100019f6                init_pwm
+                0x10001a34                pwm_calc_ch_base
+                0x10001a5c                pwm_change_top
+                0x10001a7c                pwm_change_comp
+                0x10001aa0                pwm_play_wt
+                0x10001af0                mseti
+                0x10001b04                mclri
+                0x10001b18                mset_timerri
+                0x10001b2e                mclr_timerri
+                0x10001b44                mset_exti
+                0x10001b5c                mclr_exti
+                0x10001b74                mset_meiea
+                0x10001b88                mclr_meiea
+                0x10001b9c                mset_meipra
+                0x10001bee                calc_array
+                0x10001c20                midi_play_note_dds
+                0x10001c66                midi_play_song_dds
+                0x10001d1e                midi_play_song_dma_pio_outx8
+                0x10001de2                midi_parse_msg
+                0x10001e80                init_dma
+                0x10001e8e                init_dma_chx
+                0x10001efc                dma_chx_enable
+                0x10001f20                dma_chx_disable
+                0x10001f44                dma_chx_set_datasize
+                0x10001f7c                dma_chx_copy_m2m
+                0x10001fbc                dma_chx_send_m2pwm_t
+                0x10002004                dmax2_chx_send_m2pwm
+                0x1000204a                dmax2_chx_ctrl_t
+                0x1000208c                dmax2_chx_send_m2pio
+                0x100020ec                dmax2_chx_send_m2pio_t
+                0x1000214e                dma_chx_refresh_raddr_cnt
+                0x10002180                dma_chx_set_int0
+                0x100021a2                dma_chx_clr_int0
+                0x100021c4                fill_mem_byte
+                0x100021de                fill_mem_hword
+                0x100021f8                fill_mem_word
+                0x10002212                copy_wt_b2b
+                0x10002238                pump_wt_b2dhw
+                0x10002264                pump_wt_hw2dhw
+                0x10002290                init_pio_smx
+                0x1000244a                pio_smx_enable
+                0x10002488                pio_smx_disable
+                0x100024ba                pio_smx_set_clkdiv
+                0x1000251c                pio_smx_set_freq
+                0x10002546                pio_smx_calc_piox_smn
+                0x1000255e                pio_smx_calc_offsets
+                0x10002574                piox_load_prog
+                0x100025c6                pio_smx_calc_freq
+                0x1000261a                pio_smx_init_n_gpios
+                0x10002678                i2s_init_dmapp
+                0x100026b8                i2s_calc_offset_48k
+                0x100026e4                i2s_calc_offset_384k
+                0x10002710                i2s_calc_mhz_offset_48k
+                0x1000273a                i2s_calc_mhz_offset_96k
+                0x10002764                i2s_calc_mhz_offset_192k
+                0x1000278c                i2s_calc_mhz_offset_384k
+                0x100027b4                i2s_fill_buff_1wt
+                0x10002812                i2s_fill_buff_2wt
+                0x100028a4                ws2812b_send
+                0x100028f4                wake_core1
+                0x1000295a                sio_fifo_drain
+                0x1000298c                sio_fifo_write
+                0x100029ba                sio_fifo_read
+                0x100029e4                mcwo_get_pb_state
+                0x10002a80                mcwo_handle_pb_leds
+                0x10002ac6                mcwo_detune_halfnote
+                0x10002afe                mcwo_ring_bell
+                0x10002b40                mcwo_copy_rainbow
+                0x10002b78                mcwo_i2s_buff_2wt
+                0x10002c70                _start
+                0x10002cc4                main
+                0x100032bc                        . = ALIGN (0x4)
+ *fill*         0x100032ba        0x2 
+                0x100032bc                        __text_end = .
+
+.rodata         0x100032bc      0x850
+                0x100032bc                        __rodata_start = .
+ *(.rodata*)
+ .rodata.midi_luts
+                0x100032bc      0x4ec 13_pico2mcwo/13_pico2mcwo.o
+                0x100032bc                lut_midi_freq_mHz
+                0x100034b4                lut_dds_phase_offset
+                0x100036ac                lut_dma_pio_outx8
+ .rodata.pio_progs
+                0x100037a8      0x146 13_pico2mcwo/13_pico2mcwo.o
+                0x100037a8                pio_prog_toggle
+                0x100037d4                pio_prog_toggle_4hz
+                0x10003824                pio_prog_toggle_1hz
+                0x1000385c                pio_prog_ws2812b
+                0x1000388c                pio_prog_dma_outx8
+                0x100038b8                pio_prog_dma_i2s
+ *fill*         0x100038ee        0x2 
+ .rodata.uarts  0x100038f0      0x21b 13_pico2mcwo/13_pico2mcwo.o
+                0x10003b0c                        . = ALIGN (0x4)
+ *fill*         0x10003b0b        0x1 
+                0x10003b0c                        __rodata_end = .
+
+.rela.dyn       0x10003b0c        0x0
+ .rela.text     0x10003b0c        0x0 13_pico2mcwo/13_pico2mcwo.o
+
+.data           0x20000000     0x8670 load address 0x10003b0c
+                0x10003b0c                        __data_load_addr = LOADADDR (.data)
+                0x20000000                        __data_start = .
+ *(.data*)
+ .data          0x20000000        0x0 13_pico2mcwo/13_pico2mcwo.o
+ .data.mcwo_wts_16_2048_s
+                0x20000000     0x8000 13_pico2mcwo/13_pico2mcwo.o
+                0x20000000                wt_base
+                0x20000000                wt_sine
+                0x20001000                wt_triangle
+                0x20002000                wt_saw
+                0x20004000                wt_pwm_25
+                0x20005000                wt_pwm_10
+                0x20007000                wt_moog_sharktooth
+ .data.pitch    0x20008000      0x200 13_pico2mcwo/13_pico2mcwo.o
+                0x20008000                freq_change_halfnote_lut_128
+ .data.ws2812b_luts
+                0x20008200      0x420 13_pico2mcwo/13_pico2mcwo.o
+                0x20008200                ws2812b_rainbow_lut_128
+                0x20008400                ws2812b_rainbow_lut2_128
+                0x20008600                ws2812b_8_colors
+ .data.ws2812b  0x20008620       0x28 13_pico2mcwo/13_pico2mcwo.o
+ .data.mcwo     0x20008648       0x28 13_pico2mcwo/13_pico2mcwo.o
+                0x20008648                mcwo_state
+                0x2000864c                pb_prev_values
+                0x20008654                pb_prev_millis
+                0x2000865c                mcwo_ws2812b
+                0x20008670                        . = ALIGN (0x4)
+                0x20008670                        __data_end = .
+
+.bss            0x2000a000     0x8e5c load address 0x1000c17c
+                0x2000a000                        __bss_start = .
+ *(.bss*)
+ .bss           0x2000a000        0x0 13_pico2mcwo/13_pico2mcwo.o
+ .bss.adc       0x2000a000        0xc 13_pico2mcwo/13_pico2mcwo.o
+ .bss.midi      0x2000a00c       0x18 13_pico2mcwo/13_pico2mcwo.o
+ *fill*         0x2000a024     0x1fdc 
+ .bss.dma       0x2000c000     0x600c 13_pico2mcwo/13_pico2mcwo.o
+ *fill*         0x2001200c      0x3f4 
+ .bss.i2s       0x20012400      0x814 13_pico2mcwo/13_pico2mcwo.o
+ .bss.two_cores
+                0x20012c14       0x48 13_pico2mcwo/13_pico2mcwo.o
+ .bss.mcwo_main
+                0x20012c5c      0x200 13_pico2mcwo/13_pico2mcwo.o
+                0x20012e5c                        . = ALIGN (0x4)
+                0x20012e5c                        __bss_end = .
+                0x20012e5c                        __end = .
+                0x20000000                        __ram_start = ORIGIN (RAM)
+                0x20080000                        __ram_end = (ORIGIN (RAM) + LENGTH (RAM))
+                0x20082000                        __stack_top = (ORIGIN (SCRATCH_Y) + LENGTH (SCRATCH_Y))
+                0x20081000                        __stack1_top = (ORIGIN (SCRATCH_X) + LENGTH (SCRATCH_X))
+                0x20081100                        __stack_bottom = (__stack1_top + __stack_guard_bytes)
+                0x20080100                        __stack1_bottom = (__ram_end + __stack_guard_bytes)
+                0x00000100                        __stack_guard_bytes = 0x100
+                0x20012e5c                        __heap_start = __bss_end
+                0x20080000                        __heap_end = (__stack1_bottom - __stack_guard_bytes)
+                0x00000001                        ASSERT ((__stack1_bottom > __heap_start), Heap and stack1 overlap!)
+                0x00000001                        ASSERT ((__stack_bottom > __heap_start), Heap and stack0 overlap!)
+LOAD 13_pico2mcwo/13_pico2mcwo.o
+OUTPUT(13_pico2mcwo/13_pico2mcwo.elf elf32-littleriscv)
+
+.txt            0x00000000        0x0
+ .txt           0x00000000        0x0 13_pico2mcwo/13_pico2mcwo.o
+
+.riscv.attributes
+                0x00000000       0x96
+ .riscv.attributes
+                0x00000000       0x96 13_pico2mcwo/13_pico2mcwo.o
+
+.debug_line     0x00000000     0x4f29
+ .debug_line    0x00000000     0x4f29 13_pico2mcwo/13_pico2mcwo.o
+
+.debug_line_str
+                0x00000000      0x123
+ .debug_line_str
+                0x00000000      0x123 13_pico2mcwo/13_pico2mcwo.o
+
+.debug_info     0x00000000       0x25
+ .debug_info    0x00000000       0x25 13_pico2mcwo/13_pico2mcwo.o
+
+.debug_abbrev   0x00000000       0x14
+ .debug_abbrev  0x00000000       0x14 13_pico2mcwo/13_pico2mcwo.o
+
+.debug_aranges  0x00000000       0x20
+ .debug_aranges
+                0x00000000       0x20 13_pico2mcwo/13_pico2mcwo.o
+
+.debug_str      0x00000000       0x53
+ .debug_str     0x00000000       0x53 13_pico2mcwo/13_pico2mcwo.o
