@@ -1,9 +1,11 @@
-Here you will find all the assembly programs and libraries when the book is published.
+# The Practical Guide to RISC-V Assembly
 
+## Bare-Metal Programming with the Raspberry Pi Pico 2
 
+**A new book by Elektor**
 
+Assembly programs and libraries for the book.
 
+More information:
 
-<!-- 
-[Please click this link for the Assembler files](https://github.com/weigu1/riscv_assembler_rp2350_bare_metal)
---!>
+<https://www.weigu.lu/books_tutorials/guide_2_riscv/index.html>
